@@ -6,8 +6,9 @@ import sqlite3
 from decimal import Decimal, InvalidOperation
 
 from dotenv import load_dotenv
-from telegram import Update
-from telegram.ext import Application, CommandHandler, MessageHandler, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
+from types import SimpleNamespace
 
 from countries import COUNTRIES, currency_for_country
 from current_api import RateError, get_rate
@@ -22,6 +23,27 @@ HELP = ("Команды:\n/newtrip — новая поездка\n/trips — с�
         "Также можно отправить сумму и категорию обычным сообщением.")
 
 
+def menu_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Создать путешествие", callback_data="newtrip"),
+         InlineKeyboardButton("Мои путешествия", callback_data="trips")],
+        [InlineKeyboardButton("Баланс", callback_data="balance"),
+         InlineKeyboardButton("История расходов", callback_data="history:1")],
+        [InlineKeyboardButton("Изменить курс", callback_data="rate")],
+    ])
+
+
+def back_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("В меню", callback_data="menu")]])
+
+
+def clear_input(context):
+    # Переход на другой экран отменяет незавершённый ввод, но не сохранённые
+    # поездки и не индивидуальные настройки курсов уже выбранных поездок.
+    context.user_data.pop('draft', None)
+    context.user_data.pop('rate_input', None)
+
+
 def balance_text(trip):
     value = Decimal(trip['balance'])
     return (f"Поездка #{trip['id']}: {trip['origin']} → {trip['destination']}\n"
@@ -33,7 +55,10 @@ def build_application(token, api_key, db):
     app = Application.builder().token(token).build()
 
     async def start(update, context):
-        await update.message.reply_text("Здравствуйте! Я помогу учитывать бюджет путешествия.\n" + HELP)
+        clear_input(context)
+        name = getattr(update.effective_user, 'first_name', None) or 'путешественник'
+        await update.message.reply_text(f"Здравствуйте, {name}! Я помогу учитывать бюджет путешествия.\n" + HELP,
+                                        reply_markup=menu_keyboard())
 
     async def countries(update, context):
         await update.message.reply_text("Поддерживаемые страны:\n" + ", ".join(sorted(COUNTRIES)))
@@ -41,24 +66,30 @@ def build_application(token, api_key, db):
     async def newtrip(update, context):
         # Черновик хранится отдельно для каждого пользователя и только в памяти.
         # В базу поездка попадёт лишь после получения всех данных и курса.
+        clear_input(context)
         context.user_data['draft'] = {'step': 'origin'}
-        await update.message.reply_text("Введите страну отправления (список: /countries). Отмена: /cancel")
+        await update.message.reply_text("Введите страну отправления (список: /countries). Отмена: /cancel", reply_markup=back_keyboard())
 
     async def cancel(update, context):
-        context.user_data.pop('draft', None)
-        await update.message.reply_text("Создание поездки отменено.")
+        clear_input(context)
+        await update.message.reply_text("Незавершённый ввод отменён.", reply_markup=menu_keyboard())
 
     async def trips(update, context):
+        clear_input(context)
         rows = db.trips(update.effective_user.id)
         if not rows:
-            await update.message.reply_text("Поездок пока нет. Создайте: /newtrip")
+            await update.message.reply_text("Поездок пока нет. Создайте: /newtrip", reply_markup=menu_keyboard())
             return
         # Части ограничены по размеру, чтобы не превысить лимит сообщения Telegram.
-        lines = [f"#{t['id']}: {t['origin']} → {t['destination']} ({t['source']}/{t['target']})" for t in rows]
-        for i in range(0, len(lines), 30):
-            await update.message.reply_text("\n".join(lines[i:i + 30]) + "\nВыбрать: /select ID")
+        for i in range(0, len(rows), 30):
+            buttons = [[InlineKeyboardButton(f"#{t['id']}: {t['origin']} → {t['destination']}",
+                                             callback_data=f"select:{t['id']}")] for t in rows[i:i + 30]]
+            buttons.append([InlineKeyboardButton("В меню", callback_data="menu")])
+            await update.message.reply_text("Выберите путешествие (или используйте /select ID):",
+                                            reply_markup=InlineKeyboardMarkup(buttons))
 
     async def select(update, context):
+        clear_input(context)
         try:
             trip_id = int(context.args[0]) if len(context.args) == 1 else 0
             if trip_id <= 0 or trip_id > 9223372036854775807 or not db.select(update.effective_user.id, trip_id):
@@ -66,22 +97,25 @@ def build_application(token, api_key, db):
         except ValueError:
             await update.message.reply_text("Поездка не найдена. Используйте /select ID из /trips.")
             return
-        await update.message.reply_text(balance_text(db.active(update.effective_user.id)))
+        await update.message.reply_text(balance_text(db.active(update.effective_user.id)), reply_markup=back_keyboard())
 
     async def balance(update, context):
+        clear_input(context)
         trip = db.active(update.effective_user.id)
-        await update.message.reply_text(balance_text(trip) if trip else "Выберите или создайте поездку: /trips, /newtrip")
+        await update.message.reply_text(balance_text(trip) if trip else "Выберите или создайте поездку: /trips, /newtrip", reply_markup=back_keyboard())
 
     async def manual_rate(update, context):
+        # Команда с аргументом и интерактивный ввод используют одну проверку.
+        clear_input(context)
         trip = db.active(update.effective_user.id)
         if not trip:
             await update.message.reply_text("Сначала выберите поездку: /trips")
-            return
+            return False
         overrides = context.user_data.setdefault('rates', {})
         if len(context.args) == 1 and context.args[0].lower() == 'auto':
             overrides.pop(trip['id'], None)
-            await update.message.reply_text("Для следующих расходов включён автоматический курс.")
-            return
+            await update.message.reply_text("Для следующих расходов включён автоматический курс.", reply_markup=back_keyboard())
+            return True
         try:
             if len(context.args) != 1:
                 raise ValueError
@@ -92,9 +126,10 @@ def build_application(token, api_key, db):
                 raise ValueError
         except (InvalidOperation, ValueError):
             await update.message.reply_text("Укажите курс от 0.000000001 до 1000000000: /rate 0.09; сброс: /rate auto. Для одинаковых валют курс равен 1.")
-            return
+            return False
         overrides[trip['id']] = rate
-        await update.message.reply_text(f"Тестовый курс для следующих расходов: 1 {trip['source']} = {rate} {trip['target']}. Сброс: /rate auto")
+        await update.message.reply_text(f"Тестовый курс для следующих расходов: 1 {trip['source']} = {rate} {trip['target']}. Сброс: /rate auto", reply_markup=back_keyboard())
+        return True
 
     async def record_expense(update, text, context_rate):
         # Расход вводится в валюте назначения; категория после суммы необязательна.
@@ -120,9 +155,11 @@ def build_application(token, api_key, db):
             await update.message.reply_text(str(exc) or "Не удалось обработать сумму или курс.")
 
     async def expense(update, context):
+        clear_input(context)
         await record_expense(update, ' '.join(context.args), context.user_data.get('rates'))
 
     async def history(update, context):
+        clear_input(context)
         trip = db.active(update.effective_user.id)
         if not trip:
             await update.message.reply_text("Сначала выберите поездку: /trips")
@@ -136,14 +173,32 @@ def build_application(token, api_key, db):
             return
         rows = db.history(update.effective_user.id, trip['id'], offset=(page - 1) * 20)
         if not rows:
-            await update.message.reply_text("На этой странице расходов нет.")
+            await update.message.reply_text("На этой странице расходов нет.", reply_markup=back_keyboard())
             return
         lines = [f"{e['created_at']} UTC: {e['amount']} {trip['target']} ({e['source_amount']} {trip['source']}), {e['category']}" for e in rows]
-        await update.message.reply_text(f"История поездки #{trip['id']}, страница {page}:\n" + "\n".join(lines) + f"\nСледующая: /history {page + 1}")
+        buttons = []
+        if page > 1:
+            buttons.append(InlineKeyboardButton("← Назад", callback_data=f"history:{page - 1}"))
+        if len(rows) == 20 and page < 1000000:
+            buttons.append(InlineKeyboardButton("Далее →", callback_data=f"history:{page + 1}"))
+        keyboard = ([buttons] if buttons else []) + [[InlineKeyboardButton("В меню", callback_data="menu")]]
+        await update.message.reply_text(f"История поездки #{trip['id']}, страница {page}:\n" + "\n".join(lines), reply_markup=InlineKeyboardMarkup(keyboard))
 
     async def text(update, context):
         # Обычный текст зависит от контекста: при создании поездки это ответ
         # мастеру, в остальных случаях — сумма и необязательная категория расхода.
+        pending_trip = context.user_data.get('rate_input')
+        if pending_trip is not None:
+            trip = db.active(update.effective_user.id)
+            if not trip or trip['id'] != pending_trip:
+                context.user_data.pop('rate_input', None)
+                await update.message.reply_text("Активная поездка изменилась. Выберите изменение курса заново.", reply_markup=back_keyboard())
+                return
+            # Некорректный ввод не должен превращать следующую попытку в расход.
+            context.args = [update.message.text.strip()]
+            if not await manual_rate(update, context):
+                context.user_data['rate_input'] = pending_trip
+            return
         draft = context.user_data.get('draft')
         if not draft:
             await record_expense(update, update.message.text, context.user_data.get('rates'))
@@ -165,9 +220,53 @@ def build_application(token, api_key, db):
                 rate = await asyncio.to_thread(get_rate, api_key, draft['source'], draft['target'])
                 db.create(update.effective_user.id, draft['origin'], draft['destination'], draft['source'], draft['target'], initial, rate)
                 context.user_data.pop('draft', None)
-                await update.message.reply_text("Поездка создана.\n" + balance_text(db.active(update.effective_user.id)))
+                await update.message.reply_text("Поездка создана.\n" + balance_text(db.active(update.effective_user.id)), reply_markup=menu_keyboard())
         except (ValueError, RateError, InvalidOperation) as exc:
             await update.message.reply_text(str(exc) or "Не удалось обработать сумму или курс.")
+
+    async def callback(update, context):
+        query = update.callback_query
+        await query.answer()
+        # Кнопки из личного чата могут устареть; каждый выбор повторно проверяет
+        # принадлежность поездки пользователю в Storage.select, а не доверяет ID.
+        if not update.effective_chat or update.effective_chat.type != 'private':
+            return
+        data = query.data or ''
+        proxy = SimpleNamespace(message=query.message, effective_user=update.effective_user)
+        pending_trip = context.user_data.get('rate_input')
+        clear_input(context)
+        if data == 'menu':
+            await start(proxy, context)
+        elif data == 'newtrip':
+            await newtrip(proxy, context)
+        elif data == 'trips':
+            await trips(proxy, context)
+        elif data == 'balance':
+            await balance(proxy, context)
+        elif data.startswith('history:'):
+            context.args = [data.partition(':')[2]]
+            await history(proxy, context)
+        elif data.startswith('select:'):
+            context.args = [data.partition(':')[2]]
+            await select(proxy, context)
+        elif data == 'rate':
+            trip = db.active(update.effective_user.id)
+            if not trip:
+                await query.message.reply_text("Сначала выберите поездку: /trips", reply_markup=back_keyboard())
+                return
+            context.user_data['rate_input'] = trip['id']
+            keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("Автоматический курс", callback_data="rate:auto")],
+                                             [InlineKeyboardButton("В меню", callback_data="menu")]])
+            await query.message.reply_text(f"Введите курс: сколько {trip['target']} за 1 {trip['source']}, или auto.", reply_markup=keyboard)
+        elif data == 'rate:auto':
+            trip = db.active(update.effective_user.id)
+            if pending_trip is None or not trip or trip['id'] != pending_trip:
+                await query.message.reply_text("Настройка курса устарела. Откройте её заново.", reply_markup=back_keyboard())
+                return
+            context.args = ['auto']
+            await manual_rate(proxy, context)
+        else:
+            await query.message.reply_text("Неизвестное действие.", reply_markup=back_keyboard())
 
     async def error(update, context):
         # Не выводим исключение: HTTP-ошибки могут включать токены или ключи.
@@ -181,6 +280,7 @@ def build_application(token, api_key, db):
     private = filters.ChatType.PRIVATE
     for name, handler in [('start', start), ('countries', countries), ('newtrip', newtrip), ('cancel', cancel), ('trips', trips), ('select', select), ('balance', balance), ('expense', expense), ('history', history), ('rate', manual_rate)]:
         app.add_handler(CommandHandler(name, handler, filters=private))
+    app.add_handler(CallbackQueryHandler(callback))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, text))
     app.add_error_handler(error)
     return app
